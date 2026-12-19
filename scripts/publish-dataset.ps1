@@ -14,7 +14,12 @@ $outputPath = Join-Path $repoRoot "output"
 $archiveName = "niilo22-dataset.tar.gz"
 $checksumName = "$archiveName.sha256"
 
-foreach ($commandName in @("gh", "git", "tar")) {
+$python = Join-Path $repoRoot "venv/Scripts/python.exe"
+if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
+    $python = "python"
+}
+
+foreach ($commandName in @("gh", "git", $python)) {
     if (-not (Get-Command $commandName -ErrorAction SilentlyContinue)) {
         throw "Required command '$commandName' was not found."
     }
@@ -28,7 +33,7 @@ if (-not (Test-Path -LiteralPath $outputPath -PathType Container)) {
     throw "Missing transcript directory: $outputPath"
 }
 
-$videosFile = Get-Content -LiteralPath $videosJsonPath -Raw | ConvertFrom-Json
+$videosFile = Get-Content -LiteralPath $videosJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $videoCount = @($videosFile.videos).Count
 $transcriptCount = @(Get-ChildItem -LiteralPath $outputPath -File -Filter "*.json").Count
 
@@ -61,9 +66,9 @@ New-Item -ItemType Directory -Path $workPath | Out-Null
 
 try {
     Write-Host "Creating $archiveName from $videoCount videos and $transcriptCount transcript files..."
-    & tar -czf $archivePath -C $repoRoot "videos.json" "output"
+    & $python -B (Join-Path $PSScriptRoot "build_dataset.py") $archivePath
     if ($LASTEXITCODE -ne 0) {
-        throw "tar failed while creating the dataset archive."
+        throw "Could not build the dataset archive. No release was uploaded."
     }
 
     $archiveSize = (Get-Item -LiteralPath $archivePath).Length

@@ -322,7 +322,9 @@ To publish the current `videos.json` and `output/` as an immutable dataset snaps
 .\scripts\publish-dataset.ps1
 ```
 
-The script creates a timestamped `dataset-*` release containing `niilo22-dataset.tar.gz` and its SHA-256 checksum. Dataset files remain ignored by Git.
+The script uses the project's Windows venv when available and otherwise runs `python` from PATH. It creates a timestamped `dataset-*` release containing `niilo22-dataset.tar.gz` and its SHA-256 checksum. Dataset files remain ignored by Git.
+
+The publisher checks word timings before upload. If a word starts before the previous word's start, the archived copy moves its start forward to match and extends its end only if necessary. Word order and local files stay unchanged. Invalid timing values stop publication and identify the affected file.
 
 Connect to PostgreSQL from the host or another tool:
 
