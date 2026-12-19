@@ -3,7 +3,6 @@ import json
 import subprocess
 import shutil
 import sys
-import time
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 from googleapiclient.discovery import build
@@ -21,15 +20,6 @@ YT_CHANNEL = os.getenv("YT_CHANNEL", "").strip()
 # If you want to override from .env:
 DOWNLOAD_FOLDER = os.getenv("DOWNLOAD_FOLDER", "videos").strip()
 VIDEOS_JSON = "videos.json"
-YT_DLP_RETRY_DELAY_SECONDS = 2
-YT_DLP_RETRYABLE_ERRORS = (
-    "the page needs to be reloaded",
-    "po token",
-    "http error 403",
-    "timed out",
-    "temporarily unavailable",
-    "unable to download",
-)
 
 ###############################################################################
 #                        Utility / Helper Functions
@@ -133,90 +123,29 @@ def get_cookie_args() -> list[str]:
     return []
 
 
-def build_common_download_args(output_template: str) -> list[str]:
-    return [
+def download_media(download_format: str, output_base: str, video_id: str):
+    # Let yt-dlp choose the current YouTube clients and handle transient retries.
+    template = os.path.join(DOWNLOAD_FOLDER, output_base).replace("%", "%%") + ".%(ext)s"
+    cmd = [
         resolve_yt_dlp_binary(),
         "--no-playlist",
-        "--force-ipv4",
+        "--match-filters", "!is_live",
+        "--sleep-interval", "5",
+        "--max-sleep-interval", "10",
+        "--encoding", "utf-8",
         "--socket-timeout", "30",
         "--retries", "3",
         "--fragment-retries", "3",
         "--extractor-retries", "3",
-        "-o", output_template,
+        "-o", template,
         *get_cookie_args(),
     ]
-
-
-def build_download_attempts(download_format: str, output_template: str, video_id: str) -> list[tuple[str, list[str]]]:
-    """
-    Try stable extractor configurations in order.
-    """
-    video_url = f"https://www.youtube.com/watch?v={video_id}"
-    common_args = build_common_download_args(output_template)
-    stable_extractor_args = "youtube:player_client=android,web"
-    fallback_extractor_args = "youtube:player_client=android,web;youtube:skip=hls,dash"
-
-    if download_format.lower() == "mp3":
-        media_args = [
-            "--extract-audio",
-            "--audio-format", "mp3",
-            "--audio-quality", "0",
-        ]
-        return [
-            (
-                "android-web",
-                common_args + ["--extractor-args", stable_extractor_args] + media_args + [video_url],
-            ),
-            (
-                "android-web-skip-streams",
-                common_args + ["--extractor-args", fallback_extractor_args] + media_args + [video_url],
-            ),
-            (
-                "android-web-refresh-cache",
-                common_args + ["--rm-cache-dir", "--extractor-args", fallback_extractor_args] + media_args + [video_url],
-            ),
-        ]
-
-    return [
-        (
-            "android-web-merged",
-            common_args
-            + ["--extractor-args", stable_extractor_args, "-f", "bv*+ba/b", "--merge-output-format", "mp4", video_url],
-        ),
-        (
-            "android-web-progressive",
-            common_args
-            + ["--extractor-args", fallback_extractor_args, "-f", "best[ext=mp4]/best", "--merge-output-format", "mp4", video_url],
-        ),
-        (
-            "android-web-refresh-cache",
-            common_args
-            + ["--rm-cache-dir", "--extractor-args", fallback_extractor_args, "-f", "best[ext=mp4]/best", "--merge-output-format", "mp4", video_url],
-        ),
-    ]
-
-
-def is_retryable_download_error(stderr: str) -> bool:
-    lowered = stderr.lower()
-    return any(error_text in lowered for error_text in YT_DLP_RETRYABLE_ERRORS)
-
-
-def run_download_with_fallbacks(download_format: str, output_template: str, video_id: str) -> tuple[bool, str]:
-    attempts = build_download_attempts(download_format, output_template, video_id)
-    last_stderr = ""
-
-    for attempt_index, (attempt_name, cmd) in enumerate(attempts, start=1):
-        print(f"  Attempt {attempt_index}/{len(attempts)} with profile: {attempt_name}")
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode == 0:
-            return True, result.stderr
-
-        last_stderr = result.stderr.strip()
-        if attempt_index < len(attempts) and is_retryable_download_error(last_stderr):
-            print("  Retrying with a safer extractor configuration...")
-            time.sleep(YT_DLP_RETRY_DELAY_SECONDS)
-
-    return False, last_stderr
+    if download_format == "mp3":
+        cmd.extend(["--extract-audio", "--audio-format", "mp3", "--audio-quality", "0"])
+    else:
+        cmd.extend(["-f", "bv*+ba/b", "--merge-output-format", "mp4"])
+    cmd.append(f"https://www.youtube.com/watch?v={video_id}")
+    return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
 
 
 ###############################################################################
@@ -267,7 +196,7 @@ def get_channel_id(youtube, channel_name: str) -> str:
     raise ValueError(f"Could not find channel with name/handle: {channel_name}")
 
 
-def fetch_new_videos(videos_data: dict):
+def fetch_new_videos(videos_data: dict, youtube):
     if not YT_API_KEY:
         print("ERROR: YouTube API key not found. Set YT_API_KEY in .env.")
         return
@@ -278,18 +207,15 @@ def fetch_new_videos(videos_data: dict):
 
     print(f"Fetching videos for channel: {YT_CHANNEL}")
 
-    youtube = build("youtube", "v3", developerKey=YT_API_KEY)
     channel_id = get_channel_id(youtube, YT_CHANNEL)
-    print(f"DEBUG: Resolved channel_id => {channel_id}")
 
     # Get the channel's 'uploads' playlist
     try:
         ch_request = youtube.channels().list(part="contentDetails", id=channel_id)
         ch_response = ch_request.execute()
-        print("DEBUG: ch_response =>", ch_response)
         uploads_playlist_id = ch_response["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"]
-    except Exception as e:
-        print(f"Error getting uploads playlist: {e}")
+    except (HttpError, OSError, KeyError, IndexError):
+        print("Could not load the uploads playlist. Using saved videos.")
         return
 
     new_videos = []
@@ -325,16 +251,15 @@ def fetch_new_videos(videos_data: dict):
                         "downloaded": False
                     })
                     total_fetched += 1
-                    print(f"  Found NEW video: {vid_id} | {vid_title}")
 
             # If there's no next page or we've encountered an old video, break
             next_page_token = resp.get("nextPageToken")
             if not next_page_token or stop_fetching:
                 break
 
-        except HttpError as he:
-            print(f"Error while fetching playlist items: {he}")
-            break
+        except (HttpError, OSError):
+            print("Could not finish checking for new uploads. Using saved videos.")
+            return
 
     # Insert these new videos into our main data
     if new_videos:
@@ -354,80 +279,75 @@ def fetch_new_videos(videos_data: dict):
 ###############################################################################
 #                      2) Download Videos (MP3 or MP4)
 ###############################################################################
-def download_videos(videos_data: dict, download_format: str):
-    """
-    Downloads all videos from oldest to newest in the specified format.
-    Skips videos that are marked as downloaded = True or if a file is found locally.
-    Updates `videos.json` with `downloaded=True` after each successful download.
-    """
-    # Ensure download folder
-    if not os.path.exists(DOWNLOAD_FOLDER):
-        os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
+def unavailable_video_ids(youtube, video_ids: list[str]) -> set[str]:
+    """Recheck pending IDs each run so finished streams can become downloadable."""
+    unavailable = set()
+    if youtube is None:
+        return unavailable
 
-    # Sort the videos from oldest to newest
-    sorted_videos = sorted(videos_data["videos"], key=lambda x: x["publishedAt"])
+    for start in range(0, len(video_ids), 50):
+        batch = video_ids[start:start + 50]
+        try:
+            response = youtube.videos().list(
+                part="snippet", id=",".join(batch),
+                fields="items(id,snippet/liveBroadcastContent)",
+            ).execute()
+        except (HttpError, OSError):
+            print("Could not check the remaining livestreams. Checking each download instead.")
+            break
 
-    total_videos = len(sorted_videos)
-    completed = 0
-    for idx, vid in enumerate(sorted_videos, start=1):
-        if vid.get("downloaded", False):
-            completed += 1
-            print(f"[{idx}/{total_videos}] Skipping, already downloaded: {vid['name']}")
-            continue
+        available = {
+            item["id"] for item in response["items"]
+            if item["snippet"].get("liveBroadcastContent") not in ("live", "upcoming")
+        }
+        unavailable.update(set(batch) - available)
+    return unavailable
 
-        # Check if file already exists (just in case)
-        sanitized_title = sanitize_filename(vid["name"])
+
+def has_media(output_base: str, download_format: str) -> bool:
+    extensions = (".mp3",) if download_format == "mp3" else (".mp4", ".mkv", ".webm")
+    for ext in extensions:
+        path = os.path.join(DOWNLOAD_FOLDER, output_base + ext)
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            return True
+    return False
+
+
+def download_videos(videos_data: dict, download_format: str, youtube) -> int:
+    os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
+    pending = [v for v in videos_data["videos"] if not v.get("downloaded")]
+    pending.sort(key=lambda v: v["publishedAt"])
+    unavailable = unavailable_video_ids(youtube, [v["id"] for v in pending])
+    queue = [v for v in pending if v["id"] not in unavailable]
+    print(f"{len(queue)} to download. Skipped {len(unavailable)} live, scheduled or unavailable videos.")
+
+    completed = failed = 0
+    for idx, vid in enumerate(queue, start=1):
         unix_ts, date_str = get_unix_timestamp_and_date_string(vid["publishedAt"])
-        output_base = f"{unix_ts}_{date_str}_{vid['id']}_{sanitized_title}"
-        found_ext = check_existing_file(output_base, DOWNLOAD_FOLDER, download_format)
-        if found_ext:
-            # Mark as downloaded
-            vid["downloaded"] = True
-            write_videos_json(videos_data)
-            print(f"[{idx}/{total_videos}] File already exists ({output_base}.{found_ext}). Skipped.")
-            completed += 1
-            continue
+        output_base = f"{unix_ts}_{date_str}_{vid['id']}_{sanitize_filename(vid['name'])}"
+        if not has_media(output_base, download_format):
+            print(f"[{idx}/{len(queue)}] {vid['name']}")
+            result = download_media(download_format, output_base, vid["id"])
+            if result.returncode or not has_media(output_base, download_format):
+                error = result.stderr.lower()
+                failed += 1
+                if "http error 429" in error or "too many requests" in error or "not a bot" in error:
+                    print("YouTube blocked further downloads. Progress is saved. Try again later.")
+                    break
+                if "live event will begin" in error:
+                    print("This stream has not started yet.")
+                elif "requested format is not available" in error:
+                    print("No playable format is available for this video.")
+                else:
+                    print(f"Could not download {vid['id']}. It will be retried next time.")
+                continue
 
-        # Otherwise, let's download
-        print(f"[{idx}/{total_videos}] Downloading: {vid['name']}")
+        vid["downloaded"] = True
+        write_videos_json(videos_data)
+        completed += 1
 
-        output_template = os.path.join(DOWNLOAD_FOLDER, output_base + ".%(ext)s")
-        success, stderr = run_download_with_fallbacks(download_format, output_template, vid["id"])
-        if success:
-            actual_ext = check_existing_file(output_base, DOWNLOAD_FOLDER, download_format) or download_format
-            print(f"  Download succeeded: {output_base}.{actual_ext}")
-            vid["downloaded"] = True
-            write_videos_json(videos_data)
-            completed += 1
-        else:
-            # Log the error
-            print(f"  Download failed: {vid['name']}\n    {stderr}\n")
-            # Decide if you want to continue or break on failure
-            # We'll just continue
-
-    print(f"Download process complete. Total videos: {total_videos}, Downloaded/Skipped: {completed}.")
-
-
-def check_existing_file(output_base: str, folder: str, download_format: str):
-    """
-    Checks if there's already a file in `folder` that starts with `output_base`
-    and has the appropriate extension for the chosen format.
-    Returns the extension if found, None otherwise.
-    """
-    ext_candidates = []
-    if download_format.lower() == "mp3":
-        ext_candidates = [".mp3"]
-    else:
-        # For mp4 scenario, the final merged file might be .mp4
-        ext_candidates = [".mp4", ".mkv", ".webm"]  # yt-dlp might produce these if needed
-
-    for fname in os.listdir(folder):
-        if fname.startswith(output_base):
-            # Check ext
-            _, ext = os.path.splitext(fname)
-            if ext.lower() in ext_candidates:
-                return ext.lower().lstrip(".")
-    return None
+    print(f"Completed {completed} of {len(queue)}. Failed {failed}.")
+    return 1 if failed else 0
 
 
 ###############################################################################
@@ -439,7 +359,8 @@ def main():
 
     # 2) Fetch new videos from the YouTube channel
     print("=" * 60)
-    fetch_new_videos(videos_data)
+    youtube = build("youtube", "v3", developerKey=YT_API_KEY) if YT_API_KEY else None
+    fetch_new_videos(videos_data, youtube)
     print("=" * 60)
 
     # 3) Ask user if they'd like to download mp3 or mp4, unless provided via argv.
@@ -448,10 +369,8 @@ def main():
         choice = input("Download format? (mp3/mp4): ").strip().lower()
 
     # 4) Download them from oldest to newest
-    download_videos(videos_data, choice)
-
-    print("\nAll done!")
+    return download_videos(videos_data, choice, youtube)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

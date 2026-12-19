@@ -1,5 +1,10 @@
 import os
 import time
+from itertools import chain
+
+import av
+import numpy as np
+from faster_whisper.audio import decode_audio
 from pipeline_files import parse_video_filename, write_json_atomic
 from tqdm import tqdm
 from faster_whisper import WhisperModel, BatchedInferencePipeline
@@ -19,6 +24,22 @@ def save_progress(progress_file, filename):
     """
     with open(progress_file, "a", encoding="utf-8") as f:
         f.write(filename + "\n")
+
+def decode_mp3(file_path: str) -> np.ndarray:
+    try:
+        return decode_audio(file_path)
+    except IndexError:
+        # PyAV can misidentify MP3 data as video, leaving no audio stream 0.
+        with av.open(file_path, format="mp3", metadata_errors="ignore") as container:
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=16000)
+            # Flush the resampler after the last audio frame.
+            samples = [
+                chunk.to_ndarray()[0]
+                for frame in chain(container.decode(audio=0), [None])
+                for chunk in resampler.resample(frame)
+            ]
+            return np.concatenate(samples)
+
 
 def transcribe_file(
     file_path: str,
@@ -42,8 +63,8 @@ def transcribe_file(
         youtube_id, _ = parse_video_filename(mp3_filename)
         if not youtube_id:
             raise ValueError("Invalid media filename; expected timestamp_date_videoid_title.mp3")
-        segments, info = batched_model.transcribe(
-            file_path,
+        segments, _ = batched_model.transcribe(
+            decode_mp3(file_path),
             language="fi",          # Force Finnish
             vad_filter=True,        # Enable VAD
             word_timestamps=True,   # Word-level timestamps

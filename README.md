@@ -99,6 +99,8 @@ python download.py mp4
 
 `download.py` stores metadata in `videos.json`, downloads files into `videos/`, skips already downloaded files, and marks successful downloads in `videos.json`.
 
+The downloader checks pending videos in batches. It skips live, scheduled and unavailable videos and checks them again on the next run so archived streams can be downloaded later. If YouTube limits requests, wait and rerun the same command to resume. A failed download leaves the video pending and the command exits with a nonzero status.
+
 The generated media filenames include:
 
 ```text
